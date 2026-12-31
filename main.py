@@ -16,8 +16,6 @@ from mmd.checkpoint_utils import _CheckpointPickle, load_weights, MMDCheckpointI
 import dataloader
 import utils
 
-torch.autograd.set_detect_anomaly(True)
-
 omegaconf.OmegaConf.register_new_resolver(
   'cwd', os.getcwd)
 omegaconf.OmegaConf.register_new_resolver(
@@ -38,6 +36,7 @@ class GlobalBatchTrainingEpochLoop(_TrainingEpochLoop):
   def _should_check_val_fx(self, data_fetcher):
     step = self.global_step
     return (self.trainer.enable_validation and step > 0
+            and step >= self.trainer.lightning_module.config.eval.start_step
             and not self._should_accumulate()
             and step != self.last_validation_step
             and step % self.trainer.val_check_interval == 0)
@@ -321,8 +320,14 @@ def _train(diffusion_model, config, logger, tokenizer):
 
   model = diffusion_model(config, tokenizer=tokenizer)
   if ckpt_path is None and config.data.train == 'tiny_gsm':
-    model.initialize_from_checkpoint(hf_hub_download(
-      repo_id='jdeschena/s-flm', filename='tinygsm/mdlm.ckpt'))
+    path = config.training.finetune_path
+    if path:
+      path = hydra.utils.to_absolute_path(path)
+    else:
+      path = hf_hub_download(
+        repo_id='jdeschena/s-flm', filename='tinygsm/mdlm.ckpt',
+        revision='3ec8edc326c698b4f915dbfa42f0ef5c8b8815f9')
+    model.initialize_from_checkpoint(path)
 
   trainer = hydra.utils.instantiate(
     config.trainer,
@@ -330,7 +335,7 @@ def _train(diffusion_model, config, logger, tokenizer):
     callbacks=callbacks,
     strategy=hydra.utils.instantiate(config.strategy),
     logger=loggers,
-    plugins=MMDCheckpointIO(model),
+    plugins=MMDCheckpointIO(model) if config.checkpointing.ema_only else None,
     check_val_every_n_epoch=None,
     enable_progress_bar=False if config.debug else True)
   trainer.fit_loop.epoch_loop = GlobalBatchTrainingEpochLoop(
@@ -342,6 +347,7 @@ def _train(diffusion_model, config, logger, tokenizer):
             config_name='config')
 def main(config):
   """Main entry point for training."""
+  torch.autograd.set_detect_anomaly(config.detect_anomaly)
   if config.data.cache_dir:
     config.data.cache_dir = hydra.utils.to_absolute_path(config.data.cache_dir)
   L.seed_everything(config.seed)
@@ -359,6 +365,10 @@ def main(config):
             'tokenizer': tokenizer,
             'logger': logger}
   if config.mode == 'sample_eval':
+    if config.data.train == 'openwebtext-train' and config.trainer.devices > 1:
+      fabric = L.Fabric(accelerator=config.trainer.accelerator, devices=config.trainer.devices,
+                        strategy='ddp')
+      fabric.launch()
     _generate_samples(**kwargs)
   elif config.mode == 'ppl_eval':
     _eval_ppl(**kwargs)

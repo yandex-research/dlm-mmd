@@ -36,21 +36,21 @@ Training and evaluation scripts automatically download the checkpoints and token
 
 ## Reference Results
 
-**OpenWebText:** MDLM-MMD results averaged over five seeds, using 1,000 generated sequences of length 1,024 per seed and GPT-2 Large for generative perplexity.
+**OpenWebText:** MDLM-MMD results averaged over five seeds, using 128 generated sequences of length 1,024 per seed and GPT-2 Large for generative perplexity. For each sampling budget, we report the result closest to the data entropy (H = 5.43).
 
 | Sampling steps | Gen. PPL ↓ | Entropy |
 | --- | --- | --- |
-| 8 | 43.50 | 5.43 |
-| 16 | 26.84 | 5.42 |
-| 32 | 21.46 | 5.39 |
+| 8 | 42.03 | 5.42 |
+| 16 | 25.91 | 5.41 |
+| 32 | 21.16 | 5.39 |
 
-**GSM8K:** MDLM-MMD reaches approximately 54% final-answer accuracy at approximately 49 model forward passes per sequence, using confidence-threshold decoding.
+**GSM8K:** MDLM-MMD reaches approximately 54% final-answer accuracy at approximately 52 model forward passes per sequence, using confidence-threshold decoding.
 
 [![GSM8K accuracy versus mean sampling steps for models trained on TinyGSM (paper Figure 3, left)](assets/tinygsm_results.svg)](assets/tinygsm_results.pdf)
 
 ## Evaluation
 
-Run the standalone scripts from the repository root on one CUDA GPU to evaluate the post-trained models using EMA weights.
+Run the standalone scripts from the repository root to evaluate the EMA checkpoints (step 3,250 for OpenWebText and 8,000 for TinyGSM). To evaluate a local checkpoint, append `"eval.checkpoint_path='/path/to/model.ckpt'"`.
 
 **OpenWebText:**
 
@@ -58,7 +58,7 @@ Run the standalone scripts from the repository root on one CUDA GPU to evaluate 
 bash scripts/generation_mmd_mdlm.sh
 ```
 
-Evaluates five seeds with 1,000 samples per seed at 8, 16, and 32 sampling steps across 12 temperatures. Saves GPT-2-large generative perplexity and token entropy to `owt_eval.json`.
+Evaluates five seeds with 128 samples per seed at 8, 16, and 32 sampling steps across 12 temperatures. Saves GPT-2-large generative perplexity and token entropy to `owt_eval.json`.
 
 **GSM8K:**
 
@@ -66,7 +66,7 @@ Evaluates five seeds with 1,000 samples per seed at 8, 16, and 32 sampling steps
 bash scripts/generation_mmd_mdlm_tinygsm.sh
 ```
 
-Evaluates all 1,319 GSM8K test questions using 14 confidence thresholds. Saves executed-answer accuracy and mean forward passes per example to `tinygsm_eval.json`.
+Evaluates all 1,319 GSM8K test questions using 27 confidence thresholds. Saves executed-answer accuracy and mean forward passes per example to `tinygsm_eval.json`.
 
 ## Data Preparation
 
@@ -83,7 +83,7 @@ The training scripts automatically download and cache these tokenized datasets.
 
 ## Training
 
-Run from the repository root with 8 CUDA GPUs.
+Run from the repository root. Set `DEVICES` to change the number of GPUs.
 
 **OpenWebText:**
 

@@ -15,6 +15,7 @@ import datasets
 from filelock import FileLock
 import fsspec
 from huggingface_hub.utils import HfHubHTTPError
+from hydra.utils import to_absolute_path
 import numpy as np
 import requests
 import tokenizers
@@ -363,9 +364,7 @@ def get_tiny_gsm_dataset(config, tokenizer):
   Examples are encoded as:
     [BOS] question separator answer [EOS]
 
-  The attention mask controls which tokens contribute to the loss. For IDLM
-  distillation on TinyGSM we train on answer tokens and padding, but not on the
-  prompt tokens.
+  Padding can be masked, but MMD scores only masked answer tokens through EOS.
   """
   mask_tag = 'full' if config.data.train_on_prompt else 'answer_only'
   filter_tag = '_filtered' if config.data.filter_too_long else ''
@@ -377,23 +376,32 @@ def get_tiny_gsm_dataset(config, tokenizer):
               f'_{mask_tag}{filter_tag}{wrap_tag}{pad_tag}_{tokenizer_tag}')
   split_names = ['train', 'validation']
 
-  if all(utils.fsspec_exists(os.path.join(save_dir, split))
-         for split in split_names):
-    return datasets.load_from_disk(save_dir)
-
-  # Reuse prepared caches from the older TinyGSM code.
   separator_tag = config.data.separator.encode('utf-8').hex()
   tagged_save_dir = f'{save_dir}_sep{separator_tag}'
   if all(utils.fsspec_exists(os.path.join(tagged_save_dir, split))
          for split in split_names):
     return datasets.load_from_disk(tagged_save_dir)
 
+  if config.data.separator == r'\n' and all(
+      utils.fsspec_exists(os.path.join(save_dir, split)) for split in split_names):
+    legacy = datasets.load_from_disk(save_dir)
+    suffix = tokenizer(config.data.separator, add_special_tokens=False).input_ids
+
+    def matches_separator(row):
+      end = row['prompt_len']
+      return row['input_ids'][end - len(suffix):end] == suffix
+
+    if all(matches_separator(legacy[split][0]) for split in split_names):
+      return legacy
+
+  save_dir = tagged_save_dir
   prepared = _load_preprocessed_tiny_gsm(config, save_dir)
   if prepared is not None:
     return prepared
 
   data_path = getattr(config.data, 'data_path', None)
   if data_path:
+    data_path = to_absolute_path(os.path.expanduser(data_path))
     LOGGER.info(f'Preparing TinyGSM-style dataset from {data_path}.')
     with open(data_path) as f:
       records = json.load(f)

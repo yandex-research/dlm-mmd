@@ -12,9 +12,12 @@ defaults:
 
 mode: train  # train / ppl_eval / sample_eval
 debug: False
+detect_anomaly: True
 seed: 1
 
 mmd:
+  implementation: reference  # reference or fast (TinyGSM only)
+  forward_batch_size: 8
   feature_layer: 3
   kernel: token_rbf
   rbf_alpha: 2e-5  # exp(-alpha * squared_distance)
@@ -47,12 +50,14 @@ sampling:
   num_strides: 1
 
 training:
+  finetune_path: null
   ema: 0.9999
   antithetic_sampling: True
   sampling_eps: 1e-3
   loss_precision: 'bf16'  # bf16, float32, float64
 
 eval:
+  start_step: 0
   checkpoint_path: kuleshov-group/mdlm-owt  # HF model, local checkpoint, or hf://owner/repo/file.ckpt.
   pretrained_path: null  # optional HF backbone override for a local checkpoint
   tokenizer_path: null  # optional tokenizer override when loading a checkpoint
@@ -118,3 +123,4 @@ checkpointing:
   resume_from_ckpt: true
   resume_ckpt_path: ${.save_dir}/checkpoints/last.ckpt
   use_periodic_checkpoint: false  # Save numbered checkpoints by global batch (optimizer step).
+  ema_only: true  # last.ckpt always keeps the full state.

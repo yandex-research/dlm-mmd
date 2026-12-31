@@ -8,6 +8,7 @@ import warnings
 
 from hydra.utils import to_absolute_path
 import torch
+import torch.distributed as dist
 
 
 @torch.no_grad()
@@ -98,9 +99,14 @@ def evaluate(model, config):
     if model.num_tokens != 1024 or config.sampling.semi_ar:
         raise ValueError('OWT sweeps require full-sequence sampling with length 1024.')
     cfg = config.eval
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    world_size = dist.get_world_size() if dist.is_initialized() else 1
     num_samples = cfg.num_samples
     if num_samples is None:
-        num_samples = config.loader.eval_batch_size * config.sampling.num_sample_batches
+        num_samples = world_size * config.loader.eval_batch_size * config.sampling.num_sample_batches
+    if num_samples <= 0 or num_samples % world_size:
+        raise ValueError('eval.num_samples must be positive and divisible by the number of ranks.')
+    per_rank = num_samples // world_size
     results = []
     checkpoint = Path(to_absolute_path(str(Path(cfg.checkpoint_path).expanduser())))
     is_checkpoint = cfg.checkpoint_path.startswith('hf://') or checkpoint.is_file()
@@ -110,7 +116,8 @@ def evaluate(model, config):
         'num_samples_per_seed': num_samples, 'seeds': int(cfg.owt_pareto_seeds),
         'batch_size': config.loader.eval_batch_size, 'sequence_length': model.num_tokens,
         'ppl_model': cfg.gen_ppl_eval_model_name_or_path,
-        'seed_formula': '9973 * (repeat + 1) + steps; single process',
+        'world_size': world_size, 'samples_per_rank': per_rank,
+        'seed_formula': '9973 * (repeat + 1) + steps + 104729 * rank',
         'steps_exclude_final_noise_removal': True, 'reference_entropy': 5.43,
         'results': results,
     }
@@ -127,11 +134,14 @@ def evaluate(model, config):
         temporary.write_text(json.dumps(payload, indent=2) + '\n')
         temporary.replace(output)
 
+    # Scorer initialization can advance the sampling RNG.
+    model.metrics._ensure_eval_model(model.device)
     sweep(model, cfg.pareto_temperatures or [config.sampling.temperature],
           cfg.owt_pareto_steps or [config.sampling.steps],
-          seeds=int(cfg.owt_pareto_seeds), num_samples=int(num_samples),
-          on_point=save_point)
-    print(f'Results saved to {output}', flush=True)
+          seeds=int(cfg.owt_pareto_seeds), num_samples=per_rank, rank=rank,
+          on_point=save_point if rank == 0 else None)
+    if rank == 0:
+        print(f'Results saved to {output}', flush=True)
     return results
 
 

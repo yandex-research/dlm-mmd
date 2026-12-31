@@ -1,6 +1,8 @@
 """GSM8K confidence-threshold evaluation and training-validation logging."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from functools import partial
 import hashlib
 import json
 import math
@@ -77,7 +79,8 @@ def generate_samples(model, prompts, threshold, temperature=0., max_steps=None):
             # Invert the original linear schedule from the current mask fraction.
             alpha = 1 - candidates.float().mean(dim=-1, keepdim=True)
             t = ((1 - alpha) / (1 - model.noise.eps)).clamp(1e-5, 1.)
-        probs = model.forward(x, model._sigma_from_alphat(model.noise(t)[1])).exp()
+        sigma = model._sigma_from_alphat(model.noise(t)[1])
+        probs = model.forward(x, sigma, fp32_norm=True).exp()
         if temperature == 0:
             proposed = probs.argmax(dim=-1)
         elif temperature == 1:
@@ -99,6 +102,51 @@ def generate_samples(model, prompts, threshold, temperature=0., max_steps=None):
     if bool((x == model.mask_index).any()):
         raise ValueError('Decoder returned masked tokens after final noise removal.')
     return x, {'nfe': nfe, 'nfe_per_row': per_row}
+
+
+@torch.no_grad()
+def ancestral_samples(model, prompts, *, greedy=False, fold_final=True):
+    """Conditional ancestral sampling. GSM8K folds denoising into the last step."""
+    steps = model.config.sampling.steps
+    x = model.prior_sample(len(prompts), model.num_tokens)
+    for row, prompt in enumerate(prompts):
+        x[row, :len(prompt)] = torch.as_tensor(prompt, device=x.device)
+    times = torch.linspace(1, 1e-5, steps + 1, device=x.device)
+    dt = (1 - 1e-5) / steps
+    cache, nfe = None, 0
+    last = steps - 1 if fold_final else steps
+    for i in range(last + 1):
+        t = times[i] * torch.ones(len(prompts), 1, device=x.device)
+        nfe += int(cache is None)
+        if greedy:
+            # Greedy decoding still reveals positions at random.
+            alpha = model.noise(t)[1]
+            target = torch.ones_like(alpha) if i == last else model.noise(t - dt)[1]
+            if cache is None:
+                cache = model(x, model._sigma_from_alphat(alpha)).exp()
+            probability = ((target - alpha) / (1 - alpha).clamp_min(1e-12)).clamp(0, 1)
+            reveal = torch.rand(x.shape, device=x.device) < probability
+            updated = torch.where(x.eq(model.mask_index) & reveal, cache.argmax(-1), x)
+        else:
+            cache, updated = model._ancestral_update(x, t, dt, cache, noise_removal_step=i == last)
+        if not torch.equal(updated, x) or model.time_conditioning:
+            cache = None
+        x = updated
+    return x, {'nfe': nfe, 'nfe_per_row': torch.full((len(prompts),), nfe, device=x.device)}
+
+
+def log_conditional_samples(model, batches):
+    exact = count = 0
+    for tokens, lengths in batches:
+        lengths = lengths.tolist()
+        prompts = [row[:n] for row, n in zip(tokens, lengths)]
+        samples, _ = ancestral_samples(model, prompts, fold_final=False)
+        for sample, gold, start in zip(samples.cpu(), tokens.cpu(), lengths):
+            generated, answer = model.tokenizer.batch_decode(
+                [sample[start:], gold[start:]], skip_special_tokens=True)
+            exact += generated.strip() == answer.strip()
+            count += 1
+    model.log('val/answer_exact_match', exact / count, sync_dist=True)
 
 
 def grade_sample(sample, answer, timeout_s=5.):
@@ -177,12 +225,12 @@ def _settings(cfg, thresholds):
     return thresholds, batch_size, workers, cap, temperature, timeout
 
 
-def _evaluate_threshold(model, examples, threshold, pool, batch_size, temperature, cap, timeout):
+def _evaluate_samples(model, examples, sample, pool, batch_size, timeout):
     correct = count = total_nfe = batch_nfe = 0
     for start in range(0, len(examples), batch_size):
         batch = examples[start:start + batch_size]
         prompts = [example['input_ids'] for example in batch]
-        samples, metadata = generate_samples(model, prompts, threshold, temperature, cap)
+        samples, metadata = sample(prompts)
         texts = [model.tokenizer.decode(sample[len(prompt):].tolist(), skip_special_tokens=True)
                  for sample, prompt in zip(samples.cpu(), prompts)]
         pairs = zip(texts, [example['answer'] for example in batch])
@@ -209,6 +257,7 @@ def evaluate(model, config):
         'checkpoint': cfg.checkpoint_path, 'weights': 'live' if cfg.disable_ema else 'ema',
         'data_path': str(path), 'data_sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
         'sequence_length': model.num_tokens, 'separator': model.config.data.separator,
+        'prediction_normalization': 'fp32',
         'batch_size': batch_size, 'temperature': temperature, 'seed': config.seed,
         'max_steps': cap or model.num_tokens,
         'sampler': 'low_confidence_dynamic', 'scoring': 'S-FLM simple_math_problem execution',
@@ -221,8 +270,10 @@ def evaluate(model, config):
     torch.manual_seed(config.seed)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for threshold in thresholds:
-            correct, count, total_nfe, batch_nfe = _evaluate_threshold(
-                model, examples, threshold, pool, batch_size, temperature, cap, timeout)
+            sample = partial(generate_samples, model, threshold=threshold,
+                             temperature=temperature, max_steps=cap)
+            correct, count, total_nfe, batch_nfe = _evaluate_samples(
+                model, examples, sample, pool, batch_size, timeout)
             point = {'threshold': threshold, 'accuracy': correct / count,
                      'correct': correct, 'count': count,
                      'nfe': total_nfe / count, 'total_batch_forwards': batch_nfe}
@@ -236,9 +287,23 @@ def evaluate(model, config):
     return results
 
 
+def _distributed_score(model, examples, sample, pool, batch_size, timeout):
+    error = None
+    try:
+        correct, count, total_nfe, _ = _evaluate_samples(
+            model, examples, sample, pool, batch_size, timeout)
+    except Exception as caught:
+        error = caught
+    _raise_if_failed(error)
+    totals = torch.tensor([correct, count, total_nfe], dtype=torch.long, device=model.device)
+    if dist.is_available() and dist.is_initialized():
+        dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+    return totals.tolist()
+
+
 @torch.no_grad()
-def sweep(model, examples):
-    """Pool counts across rank-strided shards, including ranks with no examples."""
+def sweep(model, examples, *, ancestral=False):
+    """Log fixed-step ancestral accuracy or return a confidence-threshold curve."""
     cfg = model.config.eval
     error = None
     try:
@@ -253,29 +318,36 @@ def sweep(model, examples):
     rank = dist.get_rank() if distributed else model.trainer.global_rank
     world_size = dist.get_world_size() if distributed else getattr(model.trainer, 'world_size', 1)
     local_examples = examples[rank::world_size]
-    devices = list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
-    curve = []
-    with torch.random.fork_rng(devices=devices), ThreadPoolExecutor(max_workers=workers) as pool:
-        for threshold in thresholds:
-            torch.manual_seed(int(model.config.get('seed', 1)) + 104729 * rank)
-            error = None
-            try:
-                correct, count, total_nfe, _ = _evaluate_threshold(
-                    model, local_examples, threshold, pool, batch_size, temperature, cap, timeout)
-            except Exception as caught:
-                error = caught
-            _raise_if_failed(error)
-            totals = torch.tensor([correct, count, total_nfe], dtype=torch.float64, device=model.device)
-            if distributed:
-                dist.all_reduce(totals, op=dist.ReduceOp.SUM)
-            correct, count, total_nfe = [int(value) for value in totals.tolist()]
-            point = {'threshold': threshold, 'accuracy': correct / count,
-                     'nfe': total_nfe / count, 'correct': correct, 'count': count}
-            curve.append(point)
-            if rank == 0:
-                print(f'[gsm8k-pareto] step {model.global_step} thr {threshold:g}: '
-                      f'{100 * point["accuracy"]:.2f}% ({correct}/{count}) '
-                      f'at {point["nfe"]:.2f} NFE/example', flush=True)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        score = partial(_distributed_score, model, local_examples, pool=pool,
+                        batch_size=batch_size, timeout=timeout)
+        if ancestral:
+            for greedy, name in [(False, 'val/gsm8k_acc'), (True, 'val/gsm8k_acc_greedy')]:
+                sample = partial(ancestral_samples, model, greedy=greedy)
+                correct, count, total_nfe = score(sample)
+                model.log(name, correct / count, sync_dist=False, rank_zero_only=True)
+                if rank == 0:
+                    print(f'{name} step {model.global_step}: {correct}/{count} at '
+                          f'{total_nfe / count:.2f} NFE/example', flush=True)
+            return []
+
+        # Pair draws across thresholds without advancing the training RNG.
+        seed = int(model.config.get('seed', 1)) + 104729 * rank
+        devices = list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
+        curve = []
+        with torch.random.fork_rng(devices=devices):
+            for threshold in thresholds:
+                torch.manual_seed(seed)
+                sample = partial(generate_samples, model, threshold=threshold,
+                                 temperature=temperature, max_steps=cap)
+                correct, count, total_nfe = score(sample)
+                point = {'threshold': threshold, 'accuracy': correct / count,
+                         'nfe': total_nfe / count, 'correct': correct, 'count': count}
+                curve.append(point)
+                if rank == 0:
+                    print(f'[gsm8k-pareto_fp32norm] step {model.global_step} thr {threshold:g}: '
+                          f'{100 * point["accuracy"]:.2f}% ({correct}/{count}) '
+                          f'at {point["nfe"]:.2f} NFE/example', flush=True)
     return curve
 
 
@@ -292,7 +364,9 @@ def log_validation_gsm8k(model, initial=False):
     if count % every:
         return
     devices = list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
-    with torch.random.fork_rng(devices=devices):
+    run_sampling = cfg.generate_samples and not initial
+    rng = nullcontext() if run_sampling else torch.random.fork_rng(devices=devices)
+    with rng:
         error = None
         try:
             if getattr(model, '_gsm8k_examples', None) is None:
@@ -317,6 +391,8 @@ def log_validation_gsm8k(model, initial=False):
         except Exception as caught:
             error = caught
         _raise_if_failed(error)
+        if run_sampling:
+            sweep(model, model._gsm8k_examples, ancestral=True)
         curve = sweep(model, model._gsm8k_examples)
         error = None
         try:
@@ -359,7 +435,7 @@ def publish(model, curve, initial=False):
     history[step] = curve
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix('.tmp')
-    temporary.write_text(json.dumps({'curves': history,
+    temporary.write_text(json.dumps({'curves': history, 'prediction_normalization': 'fp32',
                                      'protocol': getattr(model, '_gsm8k_protocol', {})}, indent=2) + '\n')
     temporary.replace(path)
     if logger is None:

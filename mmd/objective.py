@@ -31,6 +31,15 @@ def _kernel_sum(left, right, selected, alpha, block_size, exclude_position=False
     return total
 
 
+def _validate_kernel(kernel, alpha, block_size):
+    if kernel != 'token_rbf':
+        raise ValueError(f'Only token_rbf is supported, got {kernel}')
+    if not math.isfinite(alpha) or alpha <= 0:
+        raise ValueError('RBF alpha must be finite and positive')
+    if block_size < 0:
+        raise ValueError('Kernel block size must be nonnegative')
+
+
 @torch.no_grad()
 def feature_reward(real, fake, selected, *, kernel='token_rbf', alpha=2e-5,
                    block_size=0, exclude_same_position=True):
@@ -39,16 +48,13 @@ def feature_reward(real, fake, selected, *, kernel='token_rbf', alpha=2e-5,
     Token RBF excludes all same-sequence fake pairs and optionally matching
     token positions across sequences. The real-real constant is omitted.
     """
-    if kernel != 'token_rbf':
-        raise ValueError(f'Only token_rbf is supported, got {kernel}')
+    _validate_kernel(kernel, alpha, block_size)
     if real.ndim != 3 or fake.ndim != 4 or fake.shape[0] != real.shape[0] \
             or fake.shape[2:] != real.shape[1:] or selected.shape != real.shape[:2]:
         raise ValueError('Expected real (N,L,D), fake (N,B,L,D), selected (N,L)')
     draws = fake.shape[1]
     if draws < 2:
         raise ValueError('token_rbf needs B >= 2')
-    if block_size < 0 or not math.isfinite(alpha) or alpha <= 0:
-        raise ValueError('block_size must be nonnegative and alpha positive')
     if block_size == 0:
         block_size = max(64, min(real.shape[1], int(((1 << 26) / max(real.shape[0], 1)) ** 0.5)))
     real, fake = real.detach().float(), fake.detach().float()
@@ -86,6 +92,7 @@ class FeatureReward:
 
     def __init__(self, backbone, layer=3, kernel='token_rbf', alpha=2e-5,
                  block_size=0, feature_batch_size=None, exclude_same_position=True):
+        _validate_kernel(kernel, alpha, block_size)
         core = getattr(backbone, 'backbone', backbone)
         blocks = getattr(core, 'blocks', None)
         if blocks is None or not 0 <= layer < len(blocks):

@@ -467,7 +467,7 @@ class DIT(nn.Module, huggingface_hub.PyTorchModelHubMixin):
     else:
       return  bias_dropout_add_scale_fused_inference
 
-  def forward(self, x, sigma):
+  def forward(self, x, sigma, *, positions=None):
     x = self.vocab_embed(x)
     if self.causal:
       t_cond = None
@@ -479,6 +479,9 @@ class DIT(nn.Module, huggingface_hub.PyTorchModelHubMixin):
     with torch.cuda.amp.autocast(dtype=torch.bfloat16):
       for i in range(len(self.blocks)):
         x = self.blocks[i](x, rotary_cos_sin, c=t_cond)
+      if positions is not None:
+        cond = None if t_cond is None else t_cond[positions[0]]
+        return self.output_layer(x[positions].unsqueeze(1), c=cond).squeeze(1)
       x = self.output_layer(x, c=t_cond)
 
     return x

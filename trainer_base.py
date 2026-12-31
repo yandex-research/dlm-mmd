@@ -1,4 +1,5 @@
 import itertools
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import hydra.utils
@@ -45,6 +46,35 @@ def _unsqueeze(x, reference):
   return x.view(
     * x.shape,
     * ((1,) * (len(reference.shape) - len(x.shape))))
+
+
+class MMDDDPStrategy(L.pytorch.strategies.DDPStrategy):
+  """Synchronize each microbatch and use BF16 autocast during backward."""
+
+  _REFERENCE_ACCUMULATION = 8
+
+  def block_backward_sync(self):
+    return nullcontext()
+
+  def backward(self, closure_loss, optimizer, *args, **kwargs):
+    plugin = self.precision_plugin
+    if self.root_device.type != 'cuda' or plugin.precision != 'bf16-mixed':
+      return super().backward(closure_loss, optimizer, *args, **kwargs)
+
+    # Keep loss / 8 during backward, then rescale the accumulated gradients.
+    trainer = self.lightning_module.trainer
+    scale = trainer.accumulate_grad_batches / self._REFERENCE_ACCUMULATION
+    if scale != 1:
+      closure_loss = closure_loss * scale
+    with plugin.train_step_context():
+      result = super().backward(closure_loss, optimizer, *args, **kwargs)
+
+    if scale != 1 and not trainer.fit_loop._should_accumulate():
+      for group in optimizer.param_groups:
+        for param in group['params']:
+          if param.grad is not None:
+            param.grad.div_(scale)
+    return result
 
 
 class GlobalBatchLearningRateMonitor(L.pytorch.callbacks.LearningRateMonitor):
@@ -263,6 +293,7 @@ class TrainerBase(L.LightningModule):
     if (self.config.data.train == 'tiny_gsm'
         and self.config.eval.get('gsm8k_at_validation', False)
         and self.config.eval.get('validate_before_train', False)
+        and self.config.eval.start_step == 0
         and self.global_step == 0):
       from mmd.tinygsm_validation import log_validation_gsm8k
       self._eval_mode()
@@ -290,10 +321,13 @@ class TrainerBase(L.LightningModule):
   def _process_model_output(self, model_output, xt, sigma):
     raise NotImplementedError
 
-  def forward(self, xt, sigma):
+  def forward(self, xt, sigma, *, fp32_norm=False):
     sigma = self._process_sigma(sigma)
     with torch.cuda.amp.autocast(dtype=torch.float32):
       model_output = self.backbone(xt, sigma)
+    if fp32_norm:
+      with torch.autocast(device_type=xt.device.type, enabled=False):
+        return self._process_model_output(model_output.float(), xt, sigma)
     return self._process_model_output(
       model_output=model_output, xt=xt, sigma=sigma)
 
@@ -325,12 +359,15 @@ class TrainerBase(L.LightningModule):
 
   def on_validation_epoch_start(self):
     self.metrics.reset()
+    self._conditional_batches = []
     self._eval_mode()
     assert self.metrics.valid_nlls.nll.mean_value == 0
     assert self.metrics.valid_nlls.nll.weight == 0
 
   def validation_step(self, batch, batch_idx):
-    del batch_idx
+    if (self.config.data.train == 'tiny_gsm' and self.config.eval.generate_samples
+        and batch_idx < self.config.sampling.num_sample_batches):
+      self._conditional_batches.append((batch['input_ids'], batch['prompt_len']))
     losses = self._loss(batch['input_ids'],
                         batch['attention_mask'])
     self.metrics.update_valid(losses.nlls, losses.prior_loss,
@@ -343,7 +380,11 @@ class TrainerBase(L.LightningModule):
     for k, v in self.metrics.valid_nlls.items():
       self.log(name=k,  value=v.compute(), on_step=False,
                on_epoch=True, sync_dist=True)
-    if ((self.config.eval.compute_perplexity_on_sanity
+    if self._conditional_batches and not self.trainer.sanity_checking:
+      from mmd.tinygsm_validation import log_conditional_samples
+      log_conditional_samples(self, self._conditional_batches)
+      self._conditional_batches.clear()
+    elif ((self.config.eval.compute_perplexity_on_sanity
          or not self.trainer.sanity_checking)
          and self.config.eval.generate_samples):
       samples, text_samples = None, None

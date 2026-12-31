@@ -1,2 +1,2 @@
-_target_: lightning.pytorch.strategies.DDPStrategy
-find_unused_parameters: false
+_target_: trainer_base.MMDDDPStrategy
+find_unused_parameters: true
